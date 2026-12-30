@@ -854,6 +854,206 @@ const detectLegacy = (module, functions, xrefs, loadStart) => {
     };
 };
 
+// WMPF 26791+ (2026-12): the launch/remote-debug config was flattened and the
+// scene/mode guard was outlined into a small helper called from OnLoadStart.
+// The helper reads a 0/1 mode flag, a scene pointer + scene value (compared
+// against 1101), and a tagged libc++ std::string (checked via its +23 marker).
+// Recover the pointer chain and field offsets from that helper.
+const recoverFlatLayout = (module, loadInstructions, functions) => {
+    const candidates = [];
+    for (let callIndex = 0; callIndex < loadInstructions.length; callIndex++) {
+        const callInstruction = loadInstructions[callIndex];
+        if (callInstruction.mnemonic !== "call") {
+            continue;
+        }
+        const target = directCallTarget(module, callInstruction);
+        if (target === null) {
+            continue;
+        }
+        let instructions;
+        try {
+            // The outlined guard helper is a tiny function that may be missing
+            // from .pdata; disassemble from the call target and stop at its ret.
+            const callee = findFunction(functions, target) || {
+                begin: target,
+                end: Math.min(target + 0x200, module.size),
+            };
+            instructions = disassemble(module, callee, 0x200);
+        } catch (_) {
+            continue;
+        }
+        // A small outlined helper may contain an early `ret` followed by a
+        // continuation block (e.g. the websocket string check after a `je`).
+        // Stop at padding (`int3`/`ud2`) that terminates the function instead.
+        const paddingIndex = instructions.findIndex(
+            (instruction) =>
+                instruction.mnemonic === "int3" || instruction.mnemonic === "ud2",
+        );
+        if (paddingIndex >= 0) {
+            instructions = instructions.slice(0, paddingIndex);
+        }
+        const comparisons = [];
+        for (let index = 0; index < instructions.length; index++) {
+            const comparison = comparisonMemoryAndImmediate(instructions[index]);
+            if (comparison !== null) {
+                comparisons.push({ ...comparison, index });
+            }
+        }
+        const sceneCmp = comparisons.find((item) => item.immediate === 1101);
+        if (sceneCmp === undefined) {
+            continue;
+        }
+        const modeCmp = comparisons.find(
+            (item) => item.immediate === 1 && item.index < sceneCmp.index,
+        );
+        if (modeCmp === undefined) {
+            continue;
+        }
+        const configExpression = resolveRegister(
+            instructions,
+            modeCmp.index,
+            modeCmp.baseRegister,
+        );
+        const configChain = unwrapLoadChain(configExpression);
+        if (
+            configChain === null ||
+            configChain.argumentIndex !== 0 ||
+            configChain.offsets.length !== 1
+        ) {
+            continue;
+        }
+        const callArgument = unwrapLoadChain(
+            resolveRegister(loadInstructions, callIndex, "rcx"),
+        );
+        if (callArgument === null || callArgument.argumentIndex !== 0) {
+            continue;
+        }
+        const configBase = canonicalRegister(modeCmp.baseRegister);
+
+        let scenePointerOffset = null;
+        let defaultHolderOffset = null;
+        for (let index = modeCmp.index + 1; index < sceneCmp.index; index++) {
+            const instruction = instructions[index];
+            if (instruction.mnemonic === "mov") {
+                const source = memoryOperand(instruction, 1);
+                if (
+                    source !== null &&
+                    !hasIndexRegister(source) &&
+                    canonicalRegister(source.value.base) === configBase
+                ) {
+                    const displacement = memoryDisplacement(source);
+                    if (displacement !== null) {
+                        scenePointerOffset = displacement;
+                    }
+                }
+            }
+            if (instruction.mnemonic === "lea") {
+                const source = memoryOperand(instruction, 1);
+                if (
+                    source !== null &&
+                    String(source.value.base).toLowerCase() === "rip"
+                ) {
+                    const displacement = memoryDisplacement(source);
+                    if (displacement !== null) {
+                        defaultHolderOffset =
+                            toOffset(module, instruction.address) +
+                            instruction.size +
+                            displacement;
+                    }
+                }
+            }
+        }
+        if (scenePointerOffset === null || defaultHolderOffset === null) {
+            continue;
+        }
+
+        let wsPointerOffset = null;
+        let hasStringCheck = false;
+        for (let index = sceneCmp.index + 1; index < instructions.length; index++) {
+            const instruction = instructions[index];
+            if (instruction.mnemonic === "movsx") {
+                const source = memoryOperand(instruction, 1);
+                if (
+                    source !== null &&
+                    !hasIndexRegister(source) &&
+                    memoryDisplacement(source) === 23
+                ) {
+                    hasStringCheck = true;
+                }
+            }
+            if (instruction.mnemonic === "mov" && wsPointerOffset === null) {
+                const source = memoryOperand(instruction, 1);
+                if (
+                    source !== null &&
+                    !hasIndexRegister(source) &&
+                    canonicalRegister(source.value.base) === configBase
+                ) {
+                    const displacement = memoryDisplacement(source);
+                    if (displacement !== null && displacement !== scenePointerOffset) {
+                        wsPointerOffset = displacement;
+                    }
+                }
+            }
+        }
+        if (wsPointerOffset === null || !hasStringCheck) {
+            continue;
+        }
+        const configPointerOffsets = [...callArgument.offsets, ...configChain.offsets];
+        if (configPointerOffsets.length !== 3) {
+            continue;
+        }
+        candidates.push({
+            ConfigPointerOffsets: configPointerOffsets,
+            ScenePointerOffset: scenePointerOffset,
+            SceneOffset: sceneCmp.displacement,
+            WebSocketStringPointerOffset: wsPointerOffset,
+            RemoteDebugModeOffset: modeCmp.displacement,
+            DefaultSceneHolderOffset: defaultHolderOffset,
+        });
+    }
+
+    const unique = new Map(
+        candidates.map((candidate) => [JSON.stringify(candidate), candidate]),
+    );
+    if (unique.size !== 1) {
+        throw new Error(`flat WMPF layout: expected one guard helper, found ${unique.size}`);
+    }
+    return Array.from(unique.values())[0];
+};
+
+const detectFlat = (module, functions, xrefs, loadStart) => {
+    const filterOffset = requireUnique(
+        "applet-webview SendToClientFilter",
+        intersectSets(xrefs.filterName, xrefs.filterFile),
+    );
+    const castOffset = requireUnique(
+        "CastToJson",
+        intersectSets(xrefs.castName, xrefs.castFile),
+    );
+    const filter = requireFunction(functions, filterOffset, "SendToClientFilter");
+    const cast = requireFunction(functions, castOffset, "CastToJson");
+    const filterInstructions = disassemble(module, filter);
+    const castPrefix = disassemble(module, cast, 0x100);
+    if (!containsDirectCall(module, filterInstructions, cast.begin)) {
+        throw new Error("SendToClientFilter does not call the detected CastToJson");
+    }
+    validateCastToJsonAbi(castPrefix);
+    const layout = recoverFlatLayout(
+        module,
+        disassemble(module, loadStart),
+        functions,
+    );
+    return {
+        LoadStartHookOffset: toHex(loadStart.begin),
+        CDPFilterHookOffset: toHex(filter.begin),
+        CastToJsonHookOffset: toHex(cast.begin),
+        MiniAppConfigStructOffsets: {
+            Layout: "flat",
+            ...layout,
+        },
+    };
+};
+
 const detect = async () => {
     if (Process.platform !== "windows" || Process.arch !== "x64") {
         throw new Error("automatic offset detection requires Windows x64");
@@ -892,11 +1092,17 @@ const detect = async () => {
             // first-call hook. New builds have multiple owners, so silently
             // falling back there could select the wrong filter.
             if (xrefs.filterName.size !== 1) {
-                throw new Error(
-                    `modern WMPF layout validation failed: ${
-                        error && error.message ? error.message : String(error)
-                    }`,
-                );
+                try {
+                    return detectFlat(module, functions, xrefs, loadStart);
+                } catch (flatError) {
+                    throw new Error(
+                        `modern WMPF layout validation failed: ${
+                            error && error.message ? error.message : String(error)
+                        }; flat layout detection failed: ${
+                            flatError && flatError.message ? flatError.message : String(flatError)
+                        }`,
+                    );
+                }
             }
         }
     }

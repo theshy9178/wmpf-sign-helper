@@ -78,10 +78,18 @@ const handleOnLoadStart = (a1, config) => {
     let miniappLaunchConfigPtr;
     let remoteDebugConfigPtr;
     let miniappScenePtr;
+    let flatWebSocketStringPtr = null;
+    let flatRemoteDebugModePtr = null;
 
     const structOffsets = config.MiniAppConfigStructOffsets
         ? config.MiniAppConfigStructOffsets
         : config.SceneOffsets;
+
+    // 2026-12 WMPF 26791+: the launch/remote-debug config was flattened and
+    // the scene/mode guard was outlined into a helper. Fields live directly on
+    // the config object; scene is a pointer to a small holder; the websocket
+    // URL is a tagged pointer to a libc++ std::string.
+    const isFlatLayout = !config.SceneOffsets && structOffsets && structOffsets.Layout === "flat";
 
     // legacy scene config
     if (config.SceneOffsets) {
@@ -99,6 +107,53 @@ const handleOnLoadStart = (a1, config) => {
             .readPointer();
 
         miniappScenePtr = remoteDebugConfigPtr.add(structOffsets[5]);
+    } else if (isFlatLayout) {
+        const cfgOffsets = structOffsets.ConfigPointerOffsets;
+        miniappLaunchConfigPtr = a1
+            .add(cfgOffsets[0])
+            .readPointer()
+            .add(cfgOffsets[1])
+            .readPointer()
+            .add(cfgOffsets[2])
+            .readPointer();
+        if (miniappLaunchConfigPtr.isNull()) {
+            send("[hook] flat layout: config pointer is null, skip");
+            return;
+        }
+
+        let sceneHolder = miniappLaunchConfigPtr
+            .add(structOffsets.ScenePointerOffset)
+            .readPointer();
+        const modeBefore = miniappLaunchConfigPtr
+            .add(structOffsets.RemoteDebugModeOffset)
+            .readInt();
+        const rawUrlPtr = miniappLaunchConfigPtr
+            .add(structOffsets.WebSocketStringPointerOffset)
+            .readPointer();
+        flatWebSocketStringPtr = rawUrlPtr.and(ptr("0xfffffffffffffffc"));
+        // Sanity-check the new layout before writing anything. remoteDebugMode
+        // is a 0/1 flag and the websocket URL field must hold a tagged pointer.
+        if ((modeBefore !== 0 && modeBefore !== 1) || flatWebSocketStringPtr.isNull()) {
+            send(`[hook] flat layout validation failed: mode=${modeBefore} rawUrlPtr=${rawUrlPtr}, skip`);
+            return;
+        }
+        // Validate that the tagged pointer looks like a libc++ std::string:
+        // short strings have a size byte 0..22 at +23; long strings have the
+        // sign bit set (negative). Random pointers usually fail this check.
+        const urlMarker = flatWebSocketStringPtr.add(23).readS8();
+        if (urlMarker > 22) {
+            send(`[hook] flat layout validation failed: url string marker=${urlMarker}, skip`);
+            return;
+        }
+        if (sceneHolder.isNull() && structOffsets.DefaultSceneHolderOffset) {
+            const fallback = Process.findModuleByName("flue.dll").base
+                .add(structOffsets.DefaultSceneHolderOffset);
+            send(`[hook] flat scene holder is null, using fallback ${fallback}`);
+            sceneHolder = fallback;
+        }
+        miniappScenePtr = sceneHolder.add(structOffsets.SceneOffset);
+        flatRemoteDebugModePtr = miniappLaunchConfigPtr.add(structOffsets.RemoteDebugModeOffset);
+        send(`[hook] flat layout: cfg=${miniappLaunchConfigPtr} sceneHolder=${sceneHolder} urlStringPtr=${flatWebSocketStringPtr} (raw ${rawUrlPtr}) modePtr=${flatRemoteDebugModePtr}`);
     } else {
         // later wmpf builds (win32)
         const launchConfigOffsets = structOffsets.LaunchConfigOffsets;
@@ -172,8 +227,12 @@ const handleOnLoadStart = (a1, config) => {
     // setup the websocket back connection URL for new flue builds
     // it's now adjustable as well :)
     const websocketUrl = "ws://localhost:9421";
-    const websocketUrlStringPtr = miniappLaunchConfigPtr
-            .add(structOffsets.WebSocketURLStringOffset);
+    const websocketUrlStringPtr = isFlatLayout
+        ? flatWebSocketStringPtr
+        : miniappLaunchConfigPtr.add(structOffsets.WebSocketURLStringOffset);
+    if (isFlatLayout && websocketUrlStringPtr.isNull()) {
+        send("[hook] websocket url string pointer is null, skip url patch");
+    } else {
     const stringMarker = websocketUrlStringPtr.add(23).readS8();
     if (stringMarker < 0) {
         // long representation: { data pointer, length, capacity | high bit }.
@@ -185,9 +244,11 @@ const handleOnLoadStart = (a1, config) => {
         websocketUrlStringPtr.add(23).writeU8(websocketUrl.length);
     }
     send(`[hook] websocket url -> ${websocketUrl}`);
+    }
 
-    const remoteDebugModePtr = remoteDebugConfigPtr
-            .add(structOffsets.RemoteDebugModeOffset);
+    const remoteDebugModePtr = isFlatLayout
+        ? flatRemoteDebugModePtr
+        : remoteDebugConfigPtr.add(structOffsets.RemoteDebugModeOffset);
     send(`[hook] remote debug mode: ${remoteDebugModePtr.readInt()} -> 1`);
     remoteDebugModePtr.writeInt(1);
 };
@@ -205,7 +266,11 @@ const patchOnLoadStart = (base, config) => {
                 args[1] = args[1].and(ptr("0xffffffffffffff00")).or(1);
             }
             // handle onLoadStart parameters
-            handleOnLoadStart(args[0], config);
+            try {
+                handleOnLoadStart(args[0], config);
+            } catch (e) {
+                send(`[hook] handleOnLoadStart error: ${e}`);
+            }
         },
         onLeave(retval) {
             // do nothing
